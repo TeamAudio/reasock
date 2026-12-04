@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Each function has a C entry point (registered as `API_*`) and a vararg
-//! wrapper for ReaScript (`APIvararg_*`), following reaspeech-lib.
+//! wrapper for ReaScript (`APIvararg_*`).
 
 use crate::bridge;
 use crate::docs;

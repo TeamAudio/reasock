@@ -2,8 +2,8 @@ name: Publish release to techaud.io
 
 on:
   release:
-    # 'released' only, not 'edited': publishing a draft emits both, which
-    # raced two website PRs for XY Pad.
+    # 'released' only, not 'edited': publishing a draft emits both, which can
+    # race two website PRs.
     types: [released]
   workflow_dispatch:
     inputs:
@@ -14,29 +14,29 @@ on:
         description: Release notes (markdown)
         required: true
 
-# Pushes and PRs happen in techaudio-web with the service token.
+# Pushes and PRs happen in the website repo with the service token.
 permissions:
   contents: read
 
 jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    if: vars.WEBSITE_REPOSITORY != '' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout techaudio-web
+      - name: Checkout website repository
         uses: actions/checkout@v7
         with:
-          repository: TeamAudio/techaudio-web
+          repository: ${{ vars.WEBSITE_REPOSITORY }}
           # Pinned: a selectable ref would let a dispatcher run arbitrary
           # action code with the service token.
           ref: main
           token: ${{ secrets.PUBLISH_RELEASE_SERVICE_TOKEN }}
           persist-credentials: false
-          path: techaudio-web
+          path: website
 
       - name: Publish release notes
-        uses: ./techaudio-web/.github/actions/publish-release
+        uses: ./website/.github/actions/publish-release
         with:
           project_id: reasock
           project_name: ReaSock

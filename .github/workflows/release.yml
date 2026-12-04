@@ -11,10 +11,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  APPLE_IDENTITY: "Developer ID Application: teamaud.io LLC (JJSFJ52FQ5)"
-  WINDOWS_PUBLISHER: TEAMAUD.IO LLC
-
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -70,6 +66,8 @@ jobs:
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
 
       - name: Sign
+        env:
+          APPLE_IDENTITY: ${{ vars.APPLE_IDENTITY }}
         run: |
           set -euo pipefail
           for file in in/*.dylib; do
@@ -135,15 +133,17 @@ jobs:
       - name: Sign with Azure Artifact Signing
         uses: azure/artifact-signing-action@v2
         with:
-          endpoint: https://eus.codesigning.azure.net/
-          signing-account-name: TechAudio
-          certificate-profile-name: TechAudio
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files-folder: ${{ github.workspace }}\in
           files-folder-filter: dll
           description: ReaSock
           description-url: https://github.com/TeamAudio/reasock
 
       - name: Verify signature
+        env:
+          WINDOWS_PUBLISHER: ${{ vars.WINDOWS_PUBLISHER }}
         shell: pwsh
         run: |
           foreach ($file in Get-ChildItem in -Filter *.dll) {

@@ -10,7 +10,6 @@ name = "reasock"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Pinned to the same reaper-rs revision as reaspeech-lib.
 reaper-low = { git = "https://github.com/helgoboss/reaper-rs.git", rev = "955d6a2e8ab3e6ea1251357ee14210cd88d4c2ae" }
 reaper-macros = { git = "https://github.com/helgoboss/reaper-rs.git", rev = "955d6a2e8ab3e6ea1251357ee14210cd88d4c2ae" }
 reaper-medium = { git = "https://github.com/helgoboss/reaper-rs.git", rev = "955d6a2e8ab3e6ea1251357ee14210cd88d4c2ae" }

@@ -201,31 +201,18 @@ library.
 
 ## Releasing
 
-Releases follow XY Pad's flow, with two human gates (a PR, then publishing a
-draft):
+Releases are built and published through GitHub Actions:
 
 1. Describe changes as they land in `releases/pending/<name>.{patch,minor,major}.md`.
-2. Run **Prepare release** (Actions tab). It bumps the version in `Cargo.toml`
-   from the largest pending level (or takes an explicit version), compiles
-   `releases/changes-X.Y.Z.md`, and opens a `release-prep` PR.
-3. Merging that PR tags `vX.Y.Z` and starts **Release** on the tag: it builds
-   all five platforms, signs and notarizes the macOS binaries (Developer ID),
-   signs the Windows DLL (Azure Artifact Signing, through the `release`
-   environment's federated credential), and attaches everything to a
-   **draft** GitHub release.
-4. Publishing the draft opens a PR in `TeamAudio/reascripts` with
-   `Extensions/ReaSock.ext` and the updated index, and a PR in
-   `TeamAudio/techaudio-web` with the release notes.
+2. Run **Prepare release** (Actions tab) to bump the version, compile
+   `releases/changes-X.Y.Z.md`, and open a `release-prep` PR.
+3. Merging that PR tags `vX.Y.Z` and builds a draft GitHub release with signed
+   binaries for all supported platforms and the bundled API reference.
+4. Publishing the release updates the ReaPack package (`TeamAudio/reascripts`)
+   and publishes `@techaudio/reasock` to npm.
 
 `scripts/release.py`, `scripts/reapack.py`, and `scripts/build_docs.py` run
-the same steps locally.
-
-Windows signing authenticates to Azure through a federated credential on the
-`techaudio-ci-signing` app registration, so no client secret is stored. GitHub
-sends this repo's OIDC subject in its ID-based form,
-`repo:TeamAudio@95143723/reasock@1433670296:environment:release`, and Azure
-needs that exact string. A credential written as
-`repo:TeamAudio/reasock:environment:release` fails with `AADSTS700213`.
+the packaging steps locally.
 
 ## Adding to the protocol
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Release helper, after XY Pad's.
+"""Release helper.
 
 Changes are described as they land, in releases/pending/<anything>.<level>.md
 where <level> is patch, minor, or major. `prepare` picks the largest level,
