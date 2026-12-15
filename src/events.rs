@@ -156,6 +156,7 @@ pub struct Stats {
     ticks: Accumulator,
     events: HashMap<EventName, EventStats>,
     methods: HashMap<String, Accumulator>,
+    timer_max: Duration,
 }
 
 #[derive(Default)]
@@ -194,6 +195,11 @@ struct EventStats {
 impl Stats {
     /// Time spent on events in one timer tick, including serializing and
     /// queueing notifications.
+    /// A whole timer tick, for `timerTickMaxMs`.
+    pub fn record_timer(&mut self, elapsed: Duration) {
+        self.timer_max = self.timer_max.max(elapsed);
+    }
+
     pub fn record_tick(&mut self, elapsed: Duration) {
         self.since.get_or_insert_with(Instant::now);
         self.ticks.record(elapsed);
@@ -219,6 +225,7 @@ impl Stats {
     }
 
     pub fn report(&self) -> DebugStats {
+        let audition = crate::audition::counters();
         let events: BTreeMap<EventName, EventTiming> = self
             .events
             .iter()
@@ -242,6 +249,12 @@ impl Stats {
                 .iter()
                 .map(|(method, accumulator)| (method.clone(), accumulator.timing()))
                 .collect(),
+            timer_tick_max_ms: self.timer_max.as_secs_f64() * 1000.0,
+            audition_active_previews: audition.active_previews,
+            audition_sources_created: audition.sources_created,
+            audition_sources_destroyed: audition.sources_destroyed,
+            audition_superseded: audition.superseded,
+            audition_detached_on_track_delete: audition.detached_on_track_delete,
         }
     }
 }

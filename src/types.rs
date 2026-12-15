@@ -135,6 +135,10 @@ pub struct TimeRange {
 /// Params of `project.changed`.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct Project {
+    /// Opaque id of the current project, issued by this server. It changes
+    /// whenever a different project becomes current (a tab switch, a close, a
+    /// reload), even for unsaved projects. Pass it to `audition.open`.
+    pub id: String,
     /// Index of the project's tab.
     pub tab: Option<usize>,
     /// File name without extension, or null until the project is saved.
@@ -453,6 +457,19 @@ pub struct Capabilities {
     /// Every method this server supports. Added in protocol 0.4.0: when it's
     /// missing, the server supports only the methods of protocol 0.3.0.
     pub methods: Vec<String>,
+    /// The FX-audition feature (`audition.*` and `items.insert`'s
+    /// `copyAuditionFx`). Added in protocol 0.6.0.
+    #[serde(rename = "auditionFx")]
+    pub audition_fx: AuditionFxCapabilities,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionFxCapabilities {
+    /// Version of the audition contract.
+    pub version: u32,
+    /// `items.insert` accepts `copyAuditionFx`.
+    pub copy_to_take: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -722,6 +739,22 @@ pub struct InsertParams {
     /// Move the edit cursor to the end of the last new item. Defaults to
     /// false.
     pub move_cursor: Option<bool>,
+    /// Copy the audition track's FX chain onto the new take. Needs exactly one
+    /// file, `arrange` `sequence`, and `track` given as the GUID of a track
+    /// other than the audition track. `revision` must still be current.
+    pub copy_audition_fx: Option<CopyAuditionFx>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyAuditionFx {
+    /// From `audition.open`.
+    #[schemars(length(min = 1, max = 64))]
+    pub session: String,
+    /// The audition chain's revision, from `audition.open` or
+    /// `audition.stateChanged`.
+    #[schemars(length(min = 1, max = 64))]
+    pub revision: String,
 }
 
 /// A media file to insert, or part of one.
@@ -801,9 +834,13 @@ pub enum TrackKeyword {
 
 /// Result of `items.insert`.
 #[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct Inserted {
     /// The new items, in the order of `files`.
     pub items: Vec<Item>,
+    /// FX copied onto the new take; only when `copyAuditionFx` was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copied_fx_count: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -815,6 +852,7 @@ pub struct DebugStatsParams {
 
 /// How much of REAPER's main thread Tell is using. Times are in microseconds.
 #[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct DebugStats {
     /// Length of the measurement window.
     pub seconds: f64,
@@ -824,6 +862,21 @@ pub struct DebugStats {
     /// Per method: calls, and their time on the main thread (not counting
     /// serializing the reply).
     pub methods: BTreeMap<String, Timing>,
+    /// Longest whole timer tick (calls, audition upkeep, and events), in
+    /// milliseconds.
+    pub timer_tick_max_ms: f64,
+    /// Audition previews registered with REAPER right now (0 or 1).
+    pub audition_active_previews: u64,
+    /// Media sources the audition created since REAPER started.
+    pub audition_sources_created: u64,
+    /// Media sources the audition destroyed since REAPER started.
+    pub audition_sources_destroyed: u64,
+    /// Audition calls answered `superseded` since REAPER started.
+    pub audition_superseded: u64,
+    /// Previews whose track was deleted while they played. REAPER removes
+    /// such a preview itself; its register is leaked rather than freed, so
+    /// each one also shows as a source created but not destroyed.
+    pub audition_detached_on_track_delete: u64,
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -846,6 +899,153 @@ pub struct EventTiming {
     pub sent: u64,
     /// Size of the most recent notification.
     pub last_bytes: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Audition
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditionOpenParams {
+    /// The current project's `id`, from `project.get` or `project.changed`.
+    #[schemars(length(min = 1, max = 64))]
+    pub project: String,
+    /// GUID of a normal track (not the master) in that project, whose FX
+    /// chain previews play through.
+    #[schemars(length(min = 1, max = 64))]
+    pub track_guid: String,
+}
+
+/// Result of `audition.open`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionOpened {
+    /// Opaque handle for this lease.
+    pub session: String,
+    /// Always 0: the first `audition.play` must use a higher generation.
+    pub generation: u64,
+    /// The audition chain's revision, for `items.insert`'s `copyAuditionFx`.
+    pub revision: String,
+    /// Whether the track has anticipative FX processing turned off (its
+    /// "Prevent anticipative FX" performance option). With it on, REAPER
+    /// renders the track's FX ahead of time, so the audition responds to
+    /// play, seek and stop roughly as late as REAPER's render-ahead buffer
+    /// (around 200 ms by default); a client may suggest turning it off. Read
+    /// only: opening never changes it.
+    pub prevents_anticipative_fx: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditionPlayParams {
+    #[schemars(length(min = 1, max = 64))]
+    pub session: String,
+    /// Higher than any generation this session has used.
+    pub generation: u64,
+    /// Absolute path of a local audio file.
+    #[schemars(length(min = 1, max = 4096))]
+    pub path: String,
+    /// Seconds into the file where the range starts, at least 0.
+    pub start_sec: f64,
+    /// Seconds into the file where the range ends, after `startSec`, at most
+    /// the file's length.
+    pub end_sec: f64,
+    /// Loop the range until stopped.
+    #[serde(rename = "loop")]
+    pub looped: bool,
+    /// Linear gain, 0 to 1.
+    #[schemars(range(min = 0, max = 1))]
+    pub gain: f64,
+}
+
+/// Result of `audition.play` and `audition.seek`.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionPosition {
+    pub generation: u64,
+    /// Seconds into the file, rounded to its nearest sample frame.
+    pub position_sec: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AuditionSeekParams {
+    #[schemars(length(min = 1, max = 64))]
+    pub session: String,
+    /// The generation of the playing preview.
+    pub generation: u64,
+    /// Seconds into the file, inside the playing range.
+    pub position_sec: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditionStopParams {
+    #[schemars(length(min = 1, max = 64))]
+    pub session: String,
+    /// At least the latest generation this session has used.
+    pub generation: u64,
+}
+
+/// Result of `audition.stop`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AuditionStopped {
+    pub generation: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AuditionSessionParams {
+    #[schemars(length(min = 1, max = 64))]
+    pub session: String,
+}
+
+/// Params of `audition.positionChanged`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionPositionChanged {
+    pub session: String,
+    pub generation: u64,
+    /// Seconds into the file.
+    pub position_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditionState {
+    Playing,
+    Stopped,
+    /// The lease can't be used any more; only `audition.close` works.
+    Invalidated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AuditionReason {
+    Play,
+    Seek,
+    Stop,
+    Ended,
+    RevisionChanged,
+    PreviewFailed,
+    Closed,
+    ProjectChanged,
+    TrackDeleted,
+    Recording,
+    Shutdown,
+}
+
+/// Params of `audition.stateChanged`.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditionStateChanged {
+    pub session: String,
+    pub generation: u64,
+    pub revision: String,
+    pub state: AuditionState,
+    /// Seconds into the file; 0 when nothing has played.
+    pub position_sec: f64,
+    pub reason: AuditionReason,
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::events::Tracker;
 use crate::log::log;
 use crate::model;
 use crate::protocol::{self, RpcError};
-use crate::server::{ConnId, Inbound};
+use crate::server::{ConnId, Inbound, Outbox};
 use crate::types::{
     ActionCapabilities, ActionContext, ActionTriggered, Capabilities, CommandRef, DebugStats,
     DebugStatsParams, Empty, EventCapabilities, EventName, InitializeParams, InitializeResult,
@@ -24,8 +24,9 @@ use reaper_medium::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ struct Connection {
     /// Opened by a script inside REAPER rather than over the socket, so it
     /// needs no token.
     local: bool,
-    outbox: Sender<String>,
+    outbox: Outbox,
     subscriptions: BTreeMap<EventName, Options>,
     /// Subscribed since the last tick; owed the current snapshot.
     pending_initial: BTreeSet<EventName>,
@@ -151,21 +152,215 @@ fn register_builtin_actions() {
     }
 }
 
+/// Set once REAPER starts exiting. REAPER can still run the timer after the
+/// at-exit hook; from then on it does nothing, so no late message, disconnect
+/// or tick calls into a REAPER that is shutting down.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
 pub extern "C" fn on_timer() {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
     let result = std::panic::catch_unwind(|| {
+        let started = Instant::now();
         let pending: Vec<Inbound> = match lock(&INBOX).as_ref() {
             Some(inbox) => inbox.try_iter().collect(),
             None => return,
         };
-        for message in pending {
-            handle_inbound(message);
+        let superseded = superseded_calls(&pending);
+        for (index, message) in pending.into_iter().enumerate() {
+            match message {
+                // Dropping the message releases its pending count.
+                Inbound::Message { conn, .. } if superseded.contains_key(&index) => {
+                    crate::audition::count_superseded();
+                    if let Some(Some(id)) = superseded.get(&index) {
+                        let error = RpcError::reason(&protocol::STALE_GENERATION, "superseded");
+                        send(conn, protocol::error_reply(id.clone(), error));
+                    }
+                }
+                // One bad message mustn't lose the others (a stop, a disconnect).
+                message => {
+                    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_inbound(message)
+                    }));
+                    if handled.is_err() {
+                        log!("panic handling a message");
+                    }
+                }
+            }
         }
         close_idle_locals();
         crate::edit::tick();
+        crate::audition::tick();
         poll_events();
+        drop_slow_connections();
+        lock(&TRACKER)
+            .get_or_insert_with(Tracker::default)
+            .stats
+            .record_timer(started.elapsed());
     });
     if result.is_err() {
         log!("panic in timer");
+    }
+}
+
+/// An audition call that passed every check that doesn't need REAPER: a
+/// JSON-RPC 2.0 request with an id, and params of the right shape. Only these
+/// may supersede other calls, so a malformed later call never drops valid
+/// queued work.
+#[derive(Debug, Clone, PartialEq)]
+enum AuditionCall {
+    Play(u64),
+    Seek(u64),
+    Stop(u64),
+    Close,
+}
+
+/// The call, its session and its request id, if `text` is a valid audition
+/// request.
+fn audition_call(text: &str) -> Option<(AuditionCall, String, serde_json::Value)> {
+    use crate::types::{AuditionPlayParams, AuditionSeekParams, AuditionSessionParams, AuditionStopParams};
+    if !text.contains("\"audition.") {
+        return None;
+    }
+    let serde_json::Value::Object(mut call) = serde_json::from_str::<serde_json::Value>(text).ok()? else {
+        return None;
+    };
+    if call.get("jsonrpc").and_then(|value| value.as_str()) != Some("2.0") {
+        return None;
+    }
+    let id = call.remove("id").filter(|id| id.is_string() || id.is_number())?;
+    let method = call.remove("method")?;
+    let params = call.remove("params")?;
+    let typed = match method.as_str()? {
+        "audition.play" => {
+            let p: AuditionPlayParams = serde_json::from_value(params).ok()?;
+            let range_ok = p.start_sec.is_finite() && p.end_sec.is_finite() && 0.0 <= p.start_sec && p.start_sec < p.end_sec;
+            let gain_ok = p.gain.is_finite() && (0.0..=1.0).contains(&p.gain);
+            (range_ok && gain_ok && !p.path.is_empty()).then_some((AuditionCall::Play(p.generation), p.session))?
+        }
+        "audition.seek" => {
+            let p: AuditionSeekParams = serde_json::from_value(params).ok()?;
+            p.position_sec.is_finite().then_some((AuditionCall::Seek(p.generation), p.session))?
+        }
+        "audition.stop" => {
+            let p: AuditionStopParams = serde_json::from_value(params).ok()?;
+            (AuditionCall::Stop(p.generation), p.session)
+        }
+        "audition.close" => {
+            let p: AuditionSessionParams = serde_json::from_value(params).ok()?;
+            (AuditionCall::Close, p.session)
+        }
+        _ => return None,
+    };
+    Some((typed.0, typed.1, id))
+}
+
+/// Of `calls` (index, connection, call, session, id), in arrival order, those
+/// a later call makes pointless, with their ids. Per session, and only for
+/// calls the lease owner (`high_water` is Some) would accept: a play drops
+/// earlier plays and seeks of lower generations, a seek drops earlier seeks
+/// of the same or lower generation, a stop drops earlier plays and seeks up to
+/// its generation, and a close drops everything before it.
+fn superseded_among(
+    calls: &[(usize, ConnId, AuditionCall, String, serde_json::Value)],
+    high_water: impl Fn(ConnId, &str) -> Option<u64>,
+) -> HashMap<usize, Option<serde_json::Value>> {
+    #[derive(Default)]
+    struct Later {
+        play: Option<u64>,
+        seek: Option<u64>,
+        fence: Option<u64>,
+    }
+    let mut later: HashMap<(ConnId, String), Later> = HashMap::new();
+    let mut superseded = HashMap::new();
+    for (index, conn, call, session, id) in calls.iter().rev() {
+        let Some(high_water) = high_water(*conn, session) else {
+            continue;
+        };
+        let after = later.entry((*conn, session.clone())).or_default();
+        let fenced = |g: u64| after.fence.is_some_and(|fence| fence >= g);
+        let dropped = match *call {
+            AuditionCall::Play(g) if g > high_water => {
+                let dropped = fenced(g) || after.play.is_some_and(|play| play > g);
+                if !dropped {
+                    after.play = after.play.max(Some(g));
+                }
+                dropped
+            }
+            AuditionCall::Seek(g) => {
+                let dropped = fenced(g)
+                    || after.play.is_some_and(|play| play > g)
+                    || after.seek.is_some_and(|seek| seek >= g);
+                if !dropped {
+                    after.seek = after.seek.max(Some(g));
+                }
+                dropped
+            }
+            AuditionCall::Stop(g) if g >= high_water => {
+                after.fence = after.fence.max(Some(g));
+                false
+            }
+            AuditionCall::Close => {
+                after.fence = Some(u64::MAX);
+                false
+            }
+            _ => false,
+        };
+        if dropped {
+            superseded.insert(*index, Some(id.clone()));
+        }
+    }
+    superseded
+}
+
+/// Audition calls among one tick's inbound messages that later ones make
+/// pointless; see `superseded_among`.
+fn superseded_calls(pending: &[Inbound]) -> HashMap<usize, Option<serde_json::Value>> {
+    let calls: Vec<_> = pending
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| match message {
+            Inbound::Message { conn, text, .. } => {
+                let (call, session, id) = audition_call(text)?;
+                Some((index, *conn, call, session, id))
+            }
+            _ => None,
+        })
+        .collect();
+    if calls.is_empty() {
+        return HashMap::new();
+    }
+    superseded_among(&calls, crate::audition::high_water)
+}
+
+thread_local! {
+    /// Connections whose outbox overflowed this tick.
+    static SLOW: RefCell<Vec<ConnId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Queues `text` for `conn`, noting the connection if it can't keep up.
+fn deliver(conn: ConnId, outbox: &Outbox, text: String) {
+    if !outbox.send(text) {
+        // Tolerates torn-down thread storage: this also runs as REAPER exits.
+        let _ = SLOW.try_with(|slow| {
+            if let Ok(mut slow) = slow.try_borrow_mut() {
+                slow.push(conn);
+            }
+        });
+    }
+}
+
+/// Drops connections that fell too far behind; their threads then close them.
+fn drop_slow_connections() {
+    let slow: Vec<ConnId> = SLOW.try_with(|slow| slow.take()).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    for conn in slow {
+        let live = with_state(|state| state.connections.contains_key(&conn));
+        if seen.insert(conn) && live {
+            log!("conn {conn}: too many unread messages; disconnecting");
+            disconnect(conn);
+        }
     }
 }
 
@@ -181,17 +376,19 @@ fn handle_inbound(message: Inbound) {
             };
             state.connections.insert(conn, connection);
         }),
-        Inbound::Message { conn, text } => {
+        Inbound::Message { conn, text, pending } => {
             let reply = protocol::handle_text(&text, |method, params| timed_call(conn, method, params));
             if let Some(reply) = reply {
                 send(conn, reply);
             }
+            drop(pending);
         }
         Inbound::Disconnected { conn } => disconnect(conn),
     }
 }
 
 fn disconnect(conn: ConnId) {
+    crate::audition::disconnected(conn);
     let removed: Vec<(CommandId, Action)> = with_state(|state| {
         state.connections.remove(&conn);
         let commands: Vec<CommandId> = state
@@ -212,16 +409,20 @@ fn disconnect(conn: ConnId) {
     }
 }
 
-fn send(conn: ConnId, text: String) {
+pub(crate) fn send(conn: ConnId, text: String) {
     let outbox = with_state(|state| state.connections.get(&conn).map(|c| c.outbox.clone()));
     if let Some(outbox) = outbox {
-        let _ = outbox.send(text);
+        deliver(conn, &outbox, text);
     }
 }
 
 /// Drops every connection, so WebSocket clients get a close frame rather than
-/// a reset when REAPER exits.
+/// a reset when REAPER exits. Runs once; the timer stops working from here on.
 pub fn shutdown() {
+    if EXITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    crate::audition::shutdown();
     with_state(|state| state.connections.clear());
     with_locals(|locals| locals.clear());
 }
@@ -295,6 +496,10 @@ pub fn initialize(conn: ConnId, params: InitializeParams) -> Result<InitializeRe
                 .iter()
                 .map(|entry| entry.name.to_owned())
                 .collect(),
+            audition_fx: crate::types::AuditionFxCapabilities {
+                version: 0,
+                copy_to_take: true,
+            },
         },
     })
 }
@@ -496,12 +701,13 @@ fn dispatch(command: CommandId) -> bool {
         let action = state.actions.get(&command)?;
         let connection = state.connections.get(&action.conn)?;
         Some((
+            action.conn,
             connection.outbox.clone(),
             action.id.clone(),
             action.command_name.clone(),
         ))
     });
-    let Some((outbox, id, command_name)) = target else {
+    let Some((conn, outbox, id, command_name)) = target else {
         return false;
     };
     let params = ActionTriggered {
@@ -509,7 +715,7 @@ fn dispatch(command: CommandId) -> bool {
         command: format!("_{command_name}"),
         context: action_context(),
     };
-    let _ = outbox.send(protocol::notification("action.triggered", &params));
+    deliver(conn, &outbox, protocol::notification("action.triggered", &params));
     true
 }
 
@@ -616,12 +822,12 @@ pub fn debug_stats(params: DebugStatsParams) -> DebugStats {
 fn poll_events() {
     let started = std::time::Instant::now();
     type Wanted = Vec<(EventName, bool, Options)>;
-    let subscribers: Vec<(Sender<String>, Wanted)> = with_state(|state| {
+    let subscribers: Vec<(ConnId, Outbox, Wanted)> = with_state(|state| {
         state
             .connections
-            .values_mut()
-            .filter(|connection| !connection.subscriptions.is_empty())
-            .map(|connection| {
+            .iter_mut()
+            .filter(|(_, connection)| !connection.subscriptions.is_empty())
+            .map(|(&conn, connection)| {
                 let wanted = connection
                     .subscriptions
                     .iter()
@@ -630,13 +836,13 @@ fn poll_events() {
                     })
                     .collect();
                 connection.pending_initial.clear();
-                (connection.outbox.clone(), wanted)
+                (conn, connection.outbox.clone(), wanted)
             })
             .collect()
     });
     let wanted: BTreeSet<EventName> = subscribers
         .iter()
-        .flat_map(|(_, events)| events.iter().map(|(event, _, _)| *event))
+        .flat_map(|(_, _, events)| events.iter().map(|(event, _, _)| *event))
         .collect();
     let wanted: Vec<EventName> = wanted.into_iter().collect();
     let mut tracker = lock(&TRACKER);
@@ -648,7 +854,7 @@ fn poll_events() {
     }
     // Serialize once per distinct rendering, however many connections share it.
     let mut messages: HashMap<(EventName, bool, Options), String> = HashMap::new();
-    for (outbox, events) in subscribers {
+    for (conn, outbox, events) in subscribers {
         for (event, initial, options) in events {
             if !(initial || changed.contains(&event)) {
                 continue;
@@ -662,7 +868,7 @@ fn poll_events() {
             }
             let message = &messages[&key];
             tracker.stats.record_send(event, message.len());
-            let _ = outbox.send(message.clone());
+            deliver(conn, &outbox, message.clone());
         }
     }
     tracker.stats.record_tick(started.elapsed());
@@ -717,7 +923,8 @@ fn error_reply(code: i64, message: &str) -> String {
 /// Opens a local connection and initializes it as `client`.
 pub fn open_local(client: &str) -> Result<ConnId, String> {
     let conn = NEXT_LOCAL.fetch_add(1, Ordering::Relaxed);
-    let (outbox, inbox) = mpsc::channel();
+    let (sender, inbox) = mpsc::channel();
+    let outbox = Outbox::unbounded(sender);
     handle_inbound(Inbound::Connected { conn, outbox });
     with_state(|state| {
         if let Some(connection) = state.connections.get_mut(&conn) {
@@ -805,5 +1012,134 @@ fn close_idle_locals() {
     for conn in idle {
         log!("conn {conn}: idle local connection");
         close_local(conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(method: &str, params: serde_json::Value) -> String {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string()
+    }
+
+    fn play(generation: u64) -> String {
+        call(
+            "audition.play",
+            serde_json::json!({
+                "session": "s", "generation": generation, "path": "/a.wav",
+                "startSec": 0, "endSec": 1, "loop": false, "gain": 1,
+            }),
+        )
+    }
+
+    /// Indices superseded among `texts`, with the lease at high water 0.
+    fn superseded(texts: &[String]) -> Vec<usize> {
+        let calls: Vec<_> = texts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, text)| {
+                let (call, session, id) = audition_call(text)?;
+                Some((index, 7, call, session, id))
+            })
+            .collect();
+        let mut found: Vec<usize> = superseded_among(&calls, |_, _| Some(0)).into_keys().collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_later_valid_play_supersedes() {
+        let seek = call("audition.seek", serde_json::json!({ "session": "s", "generation": 1, "positionSec": 0.5 }));
+        assert_eq!(superseded(&[play(1), seek, play(2)]), vec![0, 1]);
+    }
+
+    #[test]
+    fn malformed_later_calls_supersede_nothing() {
+        let bad_gain = play(2).replace("\"gain\":1", "\"gain\":7");
+        let unknown_field = play(2).replace("\"loop\":false", "\"loop\":false,\"x\":1");
+        let no_id = play(2).replace("\"id\":1,", "");
+        let null_id = play(2).replace("\"id\":1", "\"id\":null");
+        let wrong_version = play(2).replace("\"2.0\"", "\"1.0\"");
+        let bad_range = play(2).replace("\"endSec\":1", "\"endSec\":0");
+        let bad_stop = call("audition.stop", serde_json::json!({ "session": "s" }));
+        for later in [bad_gain, unknown_field, no_id, null_id, wrong_version, bad_range, bad_stop] {
+            assert!(audition_call(&later).is_none(), "{later}");
+            assert_eq!(superseded(&[play(1), later.clone()]), Vec::<usize>::new(), "{later}");
+        }
+    }
+
+    #[test]
+    fn a_stale_later_play_supersedes_nothing() {
+        let calls = [play(7), play(5)];
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let (call, session, id) = audition_call(text).unwrap();
+                (index, 7, call, session, id)
+            })
+            .collect();
+        assert!(superseded_among(&calls, |_, _| Some(5)).is_empty());
+    }
+
+    #[test]
+    fn stop_and_close_fence_earlier_work() {
+        let stop = call("audition.stop", serde_json::json!({ "session": "s", "generation": 1 }));
+        assert_eq!(superseded(&[play(1), stop, play(2)]), vec![0]);
+        let close = call("audition.close", serde_json::json!({ "session": "s" }));
+        assert_eq!(superseded(&[play(1), play(2), close]), vec![0, 1]);
+    }
+
+    #[test]
+    fn calls_on_a_session_not_owned_are_left_alone() {
+        let calls: Vec<_> = [play(1), play(2)]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let (call, session, id) = audition_call(text).unwrap();
+                (index, 7, call, session, id)
+            })
+            .collect();
+        assert!(superseded_among(&calls, |_, _| None).is_empty());
+    }
+
+    #[test]
+    fn delivery_survives_torn_down_thread_storage() {
+        use std::sync::atomic::AtomicBool;
+        static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+        static FINISHED: AtomicBool = AtomicBool::new(false);
+
+        fn gone() -> Outbox {
+            let (sender, receiver) = mpsc::channel();
+            drop(receiver);
+            Outbox::unbounded(sender)
+        }
+
+        /// Delivers from a thread-local destructor, after `SLOW` is gone, as
+        /// can happen on Windows while the DLL unloads.
+        struct Late;
+        impl Drop for Late {
+            fn drop(&mut self) {
+                TORN_DOWN.store(SLOW.try_with(|_| ()).is_err(), Ordering::SeqCst);
+                deliver(7, &gone(), "late".into());
+                drop_slow_connections();
+                FINISHED.store(true, Ordering::SeqCst);
+            }
+        }
+        thread_local! {
+            static LATE: Late = const { Late };
+        }
+
+        std::thread::spawn(|| {
+            LATE.with(|_| ());
+            // While the storage lives, a failed delivery is still noted.
+            deliver(7, &gone(), "now".into());
+            assert_eq!(SLOW.with_borrow(|slow| slow.clone()), vec![7]);
+        })
+        .join()
+        .expect("no panic");
+        assert!(TORN_DOWN.load(Ordering::SeqCst), "the storage was torn down first");
+        assert!(FINISHED.load(Ordering::SeqCst));
     }
 }

@@ -2,7 +2,7 @@
 // run `npm run generate` after the protocol changes.
 
 /** The protocol version these types describe. */
-export const PROTOCOL_VERSION = "0.5.0";
+export const PROTOCOL_VERSION = "0.6.0";
 
 export interface ActionCapabilities {
   register: boolean;
@@ -32,6 +32,67 @@ export interface ActionTriggered {
 
 export type Arrange = "sequence" | "tracks" | "takes";
 
+export interface AuditionFxCapabilities {
+  /** Version of the audition contract. */
+  version: number;
+  /** `items.insert` accepts `copyAuditionFx`. */
+  copyToTake: boolean;
+}
+
+/** Result of `audition.open`. */
+export interface AuditionOpened {
+  /** Opaque handle for this lease. */
+  session: string;
+  /** Always 0: the first `audition.play` must use a higher generation. */
+  generation: number;
+  /** The audition chain's revision, for `items.insert`'s `copyAuditionFx`. */
+  revision: string;
+  /**
+   * Whether the track has anticipative FX processing turned off (its
+   * "Prevent anticipative FX" performance option). With it on, REAPER
+   * renders the track's FX ahead of time, so the audition responds to
+   * play, seek and stop roughly as late as REAPER's render-ahead buffer
+   * (around 200 ms by default); a client may suggest turning it off. Read
+   * only: opening never changes it.
+   */
+  preventsAnticipativeFx: boolean;
+}
+
+/** Result of `audition.play` and `audition.seek`. */
+export interface AuditionPosition {
+  generation: number;
+  /** Seconds into the file, rounded to its nearest sample frame. */
+  positionSec: number;
+}
+
+/** Params of `audition.positionChanged`. */
+export interface AuditionPositionChanged {
+  session: string;
+  generation: number;
+  /** Seconds into the file. */
+  positionSec: number;
+}
+
+export type AuditionReason = "play" | "seek" | "stop" | "ended" | "revisionChanged" | "previewFailed" | "closed" | "projectChanged" | "trackDeleted" | "recording" | "shutdown";
+
+export type AuditionState = "playing" | "stopped" | "invalidated";
+
+/** Params of `audition.stateChanged`. */
+export interface AuditionStateChanged {
+  session: string;
+  generation: number;
+  revision: string;
+  state: AuditionState;
+  /** Seconds into the file; 0 when nothing has played. */
+  positionSec: number;
+  reason: AuditionReason;
+}
+
+/** Result of `audition.stop`. */
+export interface AuditionStopped {
+  generation: number;
+}
+
 export interface Capabilities {
   actions: ActionCapabilities;
   events: EventCapabilities;
@@ -40,6 +101,11 @@ export interface Capabilities {
    * missing, the server supports only the methods of protocol 0.3.0.
    */
   methods: string[];
+  /**
+   * The FX-audition feature (`audition.*` and `items.insert`'s
+   * `copyAuditionFx`). Added in protocol 0.6.0.
+   */
+  auditionFx: AuditionFxCapabilities;
 }
 
 export interface ClientInfo {
@@ -63,6 +129,16 @@ export interface CollectionOptions {
 /** A command ID, such as 40182, or a named command, such as `_SWS_ABOUT`. */
 export type CommandRef = number | string;
 
+export interface CopyAuditionFx {
+  /** From `audition.open`. */
+  session: string;
+  /**
+   * The audition chain's revision, from `audition.open` or
+   * `audition.stateChanged`.
+   */
+  revision: string;
+}
+
 /** How much of REAPER's main thread Tell is using. Times are in microseconds. */
 export interface DebugStats {
   /** Length of the measurement window. */
@@ -81,6 +157,25 @@ export interface DebugStats {
    * serializing the reply).
    */
   methods: { [key: string]: Timing };
+  /**
+   * Longest whole timer tick (calls, audition upkeep, and events), in
+   * milliseconds.
+   */
+  timerTickMaxMs: number;
+  /** Audition previews registered with REAPER right now (0 or 1). */
+  auditionActivePreviews: number;
+  /** Media sources the audition created since REAPER started. */
+  auditionSourcesCreated: number;
+  /** Media sources the audition destroyed since REAPER started. */
+  auditionSourcesDestroyed: number;
+  /** Audition calls answered `superseded` since REAPER started. */
+  auditionSuperseded: number;
+  /**
+   * Previews whose track was deleted while they played. REAPER removes
+   * such a preview itself; its register is leaked rather than freed, so
+   * each one also shows as a source created but not destroyed.
+   */
+  auditionDetachedOnTrackDelete: number;
 }
 
 /** A result with nothing to report. */
@@ -159,6 +254,8 @@ export type InsertPosition = PositionKeyword | number;
 export interface Inserted {
   /** The new items, in the order of `files`. */
   items: Item[];
+  /** FX copied onto the new take; only when `copyAuditionFx` was given. */
+  copiedFxCount?: number | null;
 }
 
 /** A media item. `guid` is stable across sessions. */
@@ -278,6 +375,12 @@ export type PositionKeyword = "cursor" | "play";
 
 /** Params of `project.changed`. */
 export interface Project {
+  /**
+   * Opaque id of the current project, issued by this server. It changes
+   * whenever a different project becomes current (a tab switch, a close, a
+   * reload), even for unsaved projects. Pass it to `audition.open`.
+   */
+  id: string;
   /** Index of the project's tab. */
   tab: number | null;
   /** File name without extension, or null until the project is saved. */
@@ -646,6 +749,12 @@ export interface Methods {
        * false.
        */
       moveCursor?: boolean | null;
+      /**
+       * Copy the audition track's FX chain onto the new take. Needs exactly one
+       * file, `arrange` `sequence`, and `track` given as the GUID of a track
+       * other than the audition track. `revision` must still be current.
+       */
+      copyAuditionFx?: CopyAuditionFx | null;
     };
     result: Inserted;
   };
@@ -742,6 +851,95 @@ export interface Methods {
     result: MarkersPage;
   };
   /**
+   * Take the audition lease on one track
+   * 
+   * Previews play through the FX chain of `trackGuid`, a normal track in the current project, whose `id` must be `project`. One connection holds the lease at a time; it's never taken from another connection, and it's released by `audition.close` or when the connection closes. Opening changes nothing in the project. Only this connection receives `audition.stateChanged` and `audition.positionChanged`; no subscription is needed. `preventsAnticipativeFx` reports the track's own performance option, read but never changed: when it's off, REAPER renders the track's FX ahead of time and the audition reacts to play, seek and stop with that render-ahead latency (around 200 ms by default).
+   */
+  "audition.open": {
+    params: {
+      /** The current project's `id`, from `project.get` or `project.changed`. */
+      project: string;
+      /**
+       * GUID of a normal track (not the master) in that project, whose FX
+       * chain previews play through.
+       */
+      trackGuid: string;
+    };
+    result: AuditionOpened;
+  };
+  /**
+   * Play a range of a file through the audition chain
+   * 
+   * Replaces whatever the session is playing. `generation` must be higher than any this session has used. The range is rounded to the file's nearest sample frames. Only existing local audio files are accepted. Once accepted (a fresh generation on a usable session), the generation is used even if the play then fails: what was playing stops, and `audition.stateChanged` reports `stopped` with reason `previewFailed`. No new preview starts while REAPER hasn't confirmed stopping an earlier one (`PreviewFailed`, reason `stopUnconfirmed`). Of several plays and seeks waiting at once, only the latest play runs; the others are answered `StaleGeneration` with reason `superseded`.
+   */
+  "audition.play": {
+    params: {
+      session: string;
+      /** Higher than any generation this session has used. */
+      generation: number;
+      /** Absolute path of a local audio file. */
+      path: string;
+      /** Seconds into the file where the range starts, at least 0. */
+      startSec: number;
+      /**
+       * Seconds into the file where the range ends, after `startSec`, at most
+       * the file's length.
+       */
+      endSec: number;
+      /** Loop the range until stopped. */
+      loop: boolean;
+      /** Linear gain, 0 to 1. */
+      gain: number;
+    };
+    result: AuditionPosition;
+  };
+  /**
+   * Move the playing preview
+   * 
+   * `positionSec` is seconds into the file, inside the playing range; looping keeps the range. A newer seek waiting at the same time replaces this one.
+   */
+  "audition.seek": {
+    params: {
+      session: string;
+      /** The generation of the playing preview. */
+      generation: number;
+      /** Seconds into the file, inside the playing range. */
+      positionSec: number;
+    };
+    result: AuditionPosition;
+  };
+  /**
+   * Stop the preview
+   * 
+   * Stops feeding the file; the track's FX tails ring out. Doesn't touch the transport. Repeating it is harmless, and every accepted stop moves the session to its generation. Plays and seeks waiting before it are dropped. Works on an invalidated session. If REAPER doesn't confirm the stop, the answer is `PreviewFailed` with reason `stopUnconfirmed`; the stop is retried, and `audition.stateChanged` reports `stopped` once it succeeds.
+   */
+  "audition.stop": {
+    params: {
+      session: string;
+      /** At least the latest generation this session has used. */
+      generation: number;
+    };
+    result: AuditionStopped;
+  };
+  /** Open the audition track's FX chain window */
+  "audition.showChain": {
+    params: {
+      session: string;
+    };
+    result: Empty;
+  };
+  /**
+   * Stop and release the audition lease
+   * 
+   * The owner receives `audition.stateChanged` with state `invalidated` and reason `closed`. Closing the session this connection closed last succeeds again. While REAPER hasn't confirmed stopping the session's preview, the lease is kept and the answer is `PreviewFailed` with reason `stopUnconfirmed`: the stop is retried every tick, `audition.stateChanged` reports `stopped` once it succeeds, and closing then works. Until then the session never reports `stopped`.
+   */
+  "audition.close": {
+    params: {
+      session: string;
+    };
+    result: Empty;
+  };
+  /**
    * Main-thread time spent on events and calls
    * 
    * Reports how much of REAPER's main thread ReaSock is using: per timer tick and per event for notifications, and per method for calls.
@@ -769,6 +967,10 @@ export interface Notifications {
   "items.selectionChanged": ItemsChange;
   /** The track selection changed, or a selected track changed */
   "tracks.selectionChanged": TracksChange;
+  /** Where the audition preview is */
+  "audition.positionChanged": AuditionPositionChanged;
+  /** The audition started, stopped, or became unusable, or its chain changed */
+  "audition.stateChanged": AuditionStateChanged;
 }
 
 export type MethodName = keyof Methods;
@@ -779,10 +981,21 @@ export const ErrorCode = {
   NotInitialized: -32001,
   AlreadyInitialized: -32002,
   Unauthorized: -32003,
+  Overloaded: -32004,
   ActionConflict: -32010,
   UnknownAction: -32011,
   UnknownCommand: -32012,
   RegistrationFailed: -32013,
   NotFound: -32014,
   MediaUnavailable: -32015,
+  InvalidSession: -32040,
+  AuditionInvalidated: -32041,
+  Recording: -32042,
+  AuditionBusy: -32043,
+  StaleGeneration: -32044,
+  NotPlaying: -32045,
+  RevisionChanged: -32046,
+  PreviewFailed: -32047,
+  UnsupportedChain: -32048,
+  CopyFailed: -32049,
 } as const;

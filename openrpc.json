@@ -2,7 +2,7 @@
   "openrpc": "1.4.1",
   "info": {
     "title": "ReaSock",
-    "version": "0.5.0",
+    "version": "0.6.0",
     "description": "JSON-RPC 2.0 over WebSocket between REAPER and outside programs. Each running REAPER announces itself in `~/.reasock/instances/<pid>.json`. After connecting, a client must call `initialize`, with the `token` from that file, before anything else except `rpc.discover`. Params are always by name. Messages the server sends to clients on its own (registered actions running, and subscribed events) are listed under `x-notifications`. Scripts inside REAPER use the same protocol through the ReaScript functions listed under `x-reascript`.",
     "license": {
       "name": "MIT"
@@ -76,6 +76,9 @@
         },
         {
           "$ref": "#/components/errors/Unauthorized"
+        },
+        {
+          "$ref": "#/components/errors/Overloaded"
         }
       ],
       "examples": [
@@ -84,7 +87,7 @@
           "params": [
             {
               "name": "protocolVersion",
-              "value": "0.5.0"
+              "value": "0.6.0"
             },
             {
               "name": "client",
@@ -101,7 +104,7 @@
           "result": {
             "name": "result",
             "value": {
-              "protocolVersion": "0.5.0",
+              "protocolVersion": "0.6.0",
               "server": {
                 "name": "reasock",
                 "version": "0.1.0"
@@ -146,8 +149,18 @@
                   "tracks.listSelected",
                   "tracks.get",
                   "markers.list",
+                  "audition.open",
+                  "audition.play",
+                  "audition.seek",
+                  "audition.stop",
+                  "audition.showChain",
+                  "audition.close",
                   "debug.stats"
-                ]
+                ],
+                "auditionFx": {
+                  "version": 0,
+                  "copyToTake": true
+                }
               }
             }
           }
@@ -794,6 +807,20 @@
               "null"
             ]
           }
+        },
+        {
+          "name": "copyAuditionFx",
+          "description": "Copy the audition track's FX chain onto the new take. Needs exactly one\nfile, `arrange` `sequence`, and `track` given as the GUID of a track\nother than the audition track. `revision` must still be current.",
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CopyAuditionFx"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
         }
       ],
       "result": {
@@ -811,6 +838,24 @@
         },
         {
           "$ref": "#/components/errors/MediaUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/AuditionInvalidated"
+        },
+        {
+          "$ref": "#/components/errors/Recording"
+        },
+        {
+          "$ref": "#/components/errors/RevisionChanged"
+        },
+        {
+          "$ref": "#/components/errors/UnsupportedChain"
+        },
+        {
+          "$ref": "#/components/errors/CopyFailed"
         }
       ],
       "examples": [
@@ -1175,6 +1220,339 @@
       ]
     },
     {
+      "name": "audition.open",
+      "summary": "Take the audition lease on one track",
+      "description": "Previews play through the FX chain of `trackGuid`, a normal track in the current project, whose `id` must be `project`. One connection holds the lease at a time; it's never taken from another connection, and it's released by `audition.close` or when the connection closes. Opening changes nothing in the project. Only this connection receives `audition.stateChanged` and `audition.positionChanged`; no subscription is needed. `preventsAnticipativeFx` reports the track's own performance option, read but never changed: when it's off, REAPER renders the track's FX ahead of time and the audition reacts to play, seek and stop with that render-ahead latency (around 200 ms by default).",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "project",
+          "description": "The current project's `id`, from `project.get` or `project.changed`.",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1
+          }
+        },
+        {
+          "name": "trackGuid",
+          "description": "GUID of a normal track (not the master) in that project, whose FX\nchain previews play through.",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AuditionOpened"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/Recording"
+        },
+        {
+          "$ref": "#/components/errors/AuditionBusy"
+        },
+        {
+          "$ref": "#/components/errors/AuditionInvalidated"
+        }
+      ]
+    },
+    {
+      "name": "audition.play",
+      "summary": "Play a range of a file through the audition chain",
+      "description": "Replaces whatever the session is playing. `generation` must be higher than any this session has used. The range is rounded to the file's nearest sample frames. Only existing local audio files are accepted. Once accepted (a fresh generation on a usable session), the generation is used even if the play then fails: what was playing stops, and `audition.stateChanged` reports `stopped` with reason `previewFailed`. No new preview starts while REAPER hasn't confirmed stopping an earlier one (`PreviewFailed`, reason `stopUnconfirmed`). Of several plays and seeks waiting at once, only the latest play runs; the others are answered `StaleGeneration` with reason `superseded`.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        {
+          "name": "generation",
+          "description": "Higher than any generation this session has used.",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "path",
+          "description": "Absolute path of a local audio file.",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "maxLength": 4096,
+            "minLength": 1
+          }
+        },
+        {
+          "name": "startSec",
+          "description": "Seconds into the file where the range starts, at least 0.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        {
+          "name": "endSec",
+          "description": "Seconds into the file where the range ends, after `startSec`, at most\nthe file's length.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        {
+          "name": "loop",
+          "description": "Loop the range until stopped.",
+          "required": true,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "gain",
+          "description": "Linear gain, 0 to 1.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double",
+            "maximum": 1,
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AuditionPosition"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/AuditionInvalidated"
+        },
+        {
+          "$ref": "#/components/errors/Recording"
+        },
+        {
+          "$ref": "#/components/errors/StaleGeneration"
+        },
+        {
+          "$ref": "#/components/errors/MediaUnavailable"
+        },
+        {
+          "$ref": "#/components/errors/PreviewFailed"
+        }
+      ]
+    },
+    {
+      "name": "audition.seek",
+      "summary": "Move the playing preview",
+      "description": "`positionSec` is seconds into the file, inside the playing range; looping keeps the range. A newer seek waiting at the same time replaces this one.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        {
+          "name": "generation",
+          "description": "The generation of the playing preview.",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "positionSec",
+          "description": "Seconds into the file, inside the playing range.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AuditionPosition"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/AuditionInvalidated"
+        },
+        {
+          "$ref": "#/components/errors/Recording"
+        },
+        {
+          "$ref": "#/components/errors/StaleGeneration"
+        },
+        {
+          "$ref": "#/components/errors/NotPlaying"
+        }
+      ]
+    },
+    {
+      "name": "audition.stop",
+      "summary": "Stop the preview",
+      "description": "Stops feeding the file; the track's FX tails ring out. Doesn't touch the transport. Repeating it is harmless, and every accepted stop moves the session to its generation. Plays and seeks waiting before it are dropped. Works on an invalidated session. If REAPER doesn't confirm the stop, the answer is `PreviewFailed` with reason `stopUnconfirmed`; the stop is retried, and `audition.stateChanged` reports `stopped` once it succeeds.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        {
+          "name": "generation",
+          "description": "At least the latest generation this session has used.",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/AuditionStopped"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/StaleGeneration"
+        },
+        {
+          "$ref": "#/components/errors/PreviewFailed"
+        }
+      ]
+    },
+    {
+      "name": "audition.showChain",
+      "summary": "Open the audition track's FX chain window",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/AuditionInvalidated"
+        },
+        {
+          "$ref": "#/components/errors/Recording"
+        },
+        {
+          "$ref": "#/components/errors/UnsupportedChain"
+        }
+      ]
+    },
+    {
+      "name": "audition.close",
+      "summary": "Stop and release the audition lease",
+      "description": "The owner receives `audition.stateChanged` with state `invalidated` and reason `closed`. Closing the session this connection closed last succeeds again. While REAPER hasn't confirmed stopping the session's preview, the lease is kept and the answer is `PreviewFailed` with reason `stopUnconfirmed`: the stop is retried every tick, `audition.stateChanged` reports `stopped` once it succeeds, and closing then works. Until then the session never reports `stopped`.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      },
+      "errors": [
+        {
+          "$ref": "#/components/errors/NotInitialized"
+        },
+        {
+          "$ref": "#/components/errors/InvalidSession"
+        },
+        {
+          "$ref": "#/components/errors/PreviewFailed"
+        }
+      ]
+    },
+    {
       "name": "debug.stats",
       "summary": "Main-thread time spent on events and calls",
       "description": "Reports how much of REAPER's main thread ReaSock is using: per timer tick and per event for notifications, and per method for calls.",
@@ -1301,6 +1679,14 @@
       "description": "Fires on tab switches, opening, saving, save-as, and the first edit after a save. Subscribe with `events.subscribe`.",
       "paramStructure": "by-name",
       "params": [
+        {
+          "name": "id",
+          "description": "Opaque id of the current project, issued by this server. It changes\nwhenever a different project becomes current (a tab switch, a close, a\nreload), even for unsaved projects. Pass it to `audition.open`.",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
         {
           "name": "tab",
           "description": "Index of the project's tab.",
@@ -1542,6 +1928,99 @@
       "x-params": {
         "$ref": "#/components/schemas/TracksChange"
       }
+    },
+    {
+      "name": "audition.positionChanged",
+      "summary": "Where the audition preview is",
+      "description": "Sent only to the lease owner, at most 20 times a second         while playing, with the latest position only.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "generation",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "positionSec",
+          "description": "Seconds into the file.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      ],
+      "x-params": {
+        "$ref": "#/components/schemas/AuditionPositionChanged"
+      }
+    },
+    {
+      "name": "audition.stateChanged",
+      "summary": "The audition started, stopped, or became unusable, or its chain changed",
+      "description": "Sent only to the lease owner. State changes are sent at         once; revision-only changes (`reason` `revisionChanged`) at most 20 times a second. `invalidated` always applies, whatever its generation.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "generation",
+          "required": true,
+          "schema": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        {
+          "name": "revision",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "state",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AuditionState"
+          }
+        },
+        {
+          "name": "positionSec",
+          "description": "Seconds into the file; 0 when nothing has played.",
+          "required": true,
+          "schema": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        {
+          "name": "reason",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/AuditionReason"
+          }
+        }
+      ],
+      "x-params": {
+        "$ref": "#/components/schemas/AuditionStateChanged"
+      }
     }
   ],
   "x-reascript": [
@@ -1704,6 +2183,181 @@
           }
         ]
       },
+      "AuditionFxCapabilities": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "Version of the audition contract."
+          },
+          "copyToTake": {
+            "type": "boolean",
+            "description": "`items.insert` accepts `copyAuditionFx`."
+          }
+        },
+        "required": [
+          "version",
+          "copyToTake"
+        ]
+      },
+      "AuditionOpened": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string",
+            "description": "Opaque handle for this lease."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Always 0: the first `audition.play` must use a higher generation."
+          },
+          "revision": {
+            "type": "string",
+            "description": "The audition chain's revision, for `items.insert`'s `copyAuditionFx`."
+          },
+          "preventsAnticipativeFx": {
+            "type": "boolean",
+            "description": "Whether the track has anticipative FX processing turned off (its\n\"Prevent anticipative FX\" performance option). With it on, REAPER\nrenders the track's FX ahead of time, so the audition responds to\nplay, seek and stop roughly as late as REAPER's render-ahead buffer\n(around 200 ms by default); a client may suggest turning it off. Read\nonly: opening never changes it."
+          }
+        },
+        "required": [
+          "session",
+          "generation",
+          "revision",
+          "preventsAnticipativeFx"
+        ],
+        "description": "Result of `audition.open`."
+      },
+      "AuditionPosition": {
+        "type": "object",
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "positionSec": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds into the file, rounded to its nearest sample frame."
+          }
+        },
+        "required": [
+          "generation",
+          "positionSec"
+        ],
+        "description": "Result of `audition.play` and `audition.seek`."
+      },
+      "AuditionPositionChanged": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "positionSec": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds into the file."
+          }
+        },
+        "required": [
+          "session",
+          "generation",
+          "positionSec"
+        ],
+        "description": "Params of `audition.positionChanged`."
+      },
+      "AuditionReason": {
+        "type": "string",
+        "enum": [
+          "play",
+          "seek",
+          "stop",
+          "ended",
+          "revisionChanged",
+          "previewFailed",
+          "closed",
+          "projectChanged",
+          "trackDeleted",
+          "recording",
+          "shutdown"
+        ]
+      },
+      "AuditionState": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "playing",
+              "stopped"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "invalidated",
+            "description": "The lease can't be used any more; only `audition.close` works."
+          }
+        ]
+      },
+      "AuditionStateChanged": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "type": "string"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/AuditionState"
+          },
+          "positionSec": {
+            "type": "number",
+            "format": "double",
+            "description": "Seconds into the file; 0 when nothing has played."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AuditionReason"
+          }
+        },
+        "required": [
+          "session",
+          "generation",
+          "revision",
+          "state",
+          "positionSec",
+          "reason"
+        ],
+        "description": "Params of `audition.stateChanged`."
+      },
+      "AuditionStopped": {
+        "type": "object",
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "required": [
+          "generation"
+        ],
+        "description": "Result of `audition.stop`."
+      },
       "Capabilities": {
         "type": "object",
         "properties": {
@@ -1719,12 +2373,21 @@
               "type": "string"
             },
             "description": "Every method this server supports. Added in protocol 0.4.0: when it's\nmissing, the server supports only the methods of protocol 0.3.0."
+          },
+          "auditionFx": {
+            "description": "The FX-audition feature (`audition.*` and `items.insert`'s\n`copyAuditionFx`). Added in protocol 0.6.0.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AuditionFxCapabilities"
+              }
+            ]
           }
         },
         "required": [
           "actions",
           "events",
-          "methods"
+          "methods",
+          "auditionFx"
         ]
       },
       "ClientInfo": {
@@ -1786,6 +2449,28 @@
         ],
         "description": "A command ID, such as 40182, or a named command, such as `_SWS_ABOUT`."
       },
+      "CopyAuditionFx": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "session": {
+            "type": "string",
+            "description": "From `audition.open`.",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "revision": {
+            "type": "string",
+            "description": "The audition chain's revision, from `audition.open` or\n`audition.stateChanged`.",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "session",
+          "revision"
+        ]
+      },
       "DebugStats": {
         "type": "object",
         "properties": {
@@ -1829,13 +2514,54 @@
               "$ref": "#/components/schemas/Timing"
             },
             "description": "Per method: calls, and their time on the main thread (not counting\nserializing the reply)."
+          },
+          "timerTickMaxMs": {
+            "type": "number",
+            "format": "double",
+            "description": "Longest whole timer tick (calls, audition upkeep, and events), in\nmilliseconds."
+          },
+          "auditionActivePreviews": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Audition previews registered with REAPER right now (0 or 1)."
+          },
+          "auditionSourcesCreated": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Media sources the audition created since REAPER started."
+          },
+          "auditionSourcesDestroyed": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Media sources the audition destroyed since REAPER started."
+          },
+          "auditionSuperseded": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Audition calls answered `superseded` since REAPER started."
+          },
+          "auditionDetachedOnTrackDelete": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Previews whose track was deleted while they played. REAPER removes\nsuch a preview itself; its register is leaked rather than freed, so\neach one also shows as a source created but not destroyed."
           }
         },
         "required": [
           "seconds",
           "ticks",
           "events",
-          "methods"
+          "methods",
+          "timerTickMaxMs",
+          "auditionActivePreviews",
+          "auditionSourcesCreated",
+          "auditionSourcesDestroyed",
+          "auditionSuperseded",
+          "auditionDetachedOnTrackDelete"
         ],
         "description": "How much of REAPER's main thread Tell is using. Times are in microseconds."
       },
@@ -2047,6 +2773,15 @@
               "$ref": "#/components/schemas/Item"
             },
             "description": "The new items, in the order of `files`."
+          },
+          "copiedFxCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0,
+            "description": "FX copied onto the new take; only when `copyAuditionFx` was given."
           }
         },
         "required": [
@@ -2405,6 +3140,10 @@
       "Project": {
         "type": "object",
         "properties": {
+          "id": {
+            "type": "string",
+            "description": "Opaque id of the current project, issued by this server. It changes\nwhenever a different project becomes current (a tab switch, a close, a\nreload), even for unsaved projects. Pass it to `audition.open`."
+          },
           "tab": {
             "type": [
               "integer",
@@ -2434,6 +3173,7 @@
           }
         },
         "required": [
+          "id",
           "tab",
           "name",
           "path",
@@ -2950,6 +3690,10 @@
         "code": -32003,
         "message": "missing or wrong token; read it from this REAPER's instance file"
       },
+      "Overloaded": {
+        "code": -32004,
+        "message": "too many calls waiting on this connection, or the call is too large"
+      },
       "ActionConflict": {
         "code": -32010,
         "message": "the action is owned by another connection"
@@ -2973,6 +3717,46 @@
       "MediaUnavailable": {
         "code": -32015,
         "message": "REAPER can't open that media file"
+      },
+      "InvalidSession": {
+        "code": -32040,
+        "message": "no such audition session"
+      },
+      "AuditionInvalidated": {
+        "code": -32041,
+        "message": "the audition's project or track is gone; close the session"
+      },
+      "Recording": {
+        "code": -32042,
+        "message": "REAPER is recording"
+      },
+      "AuditionBusy": {
+        "code": -32043,
+        "message": "another connection holds the audition"
+      },
+      "StaleGeneration": {
+        "code": -32044,
+        "message": "a newer call replaced this one"
+      },
+      "NotPlaying": {
+        "code": -32045,
+        "message": "nothing is playing"
+      },
+      "RevisionChanged": {
+        "code": -32046,
+        "message": "the audition chain changed"
+      },
+      "PreviewFailed": {
+        "code": -32047,
+        "message": "REAPER couldn't play the preview"
+      },
+      "UnsupportedChain": {
+        "code": -32048,
+        "message": "the audition chain is empty or can't be used"
+      },
+      "CopyFailed": {
+        "code": -32049,
+        "message": "the audition chain couldn't be copied"
       }
     }
   }

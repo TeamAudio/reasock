@@ -18,7 +18,7 @@ test("initializes with the protocol version and token", async () => {
   const server = new FakeReaSock();
   const client = await connect(server, { version: "1.2" });
   assert.equal(server.calls[0].method, "initialize");
-  assert.deepEqual(server.calls[0].params, { protocolVersion: "0.5.0", client: { name: "test", version: "1.2" }, token: "secret" });
+  assert.deepEqual(server.calls[0].params, { protocolVersion: "0.6.0", client: { name: "test", version: "1.2" }, token: "secret" });
   assert.equal(client.session.server.name, "reasock");
   client.close();
 });

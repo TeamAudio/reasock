@@ -1,4 +1,5 @@
 mod api;
+mod audition;
 mod bridge;
 mod collection;
 mod config;
@@ -47,9 +48,16 @@ fn plugin_main(context: PluginContext) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// REAPER calls this as it exits. A panic can't unwind out of an `extern "C"`
+/// function: it would abort REAPER, so it's caught and logged here.
 extern "C" fn on_exit() {
-    discovery::remove();
-    bridge::shutdown();
-    let closed = server::wait_for_connections(std::time::Duration::from_millis(300));
-    log!("REAPER exiting; connections closed cleanly: {closed}");
+    let result = std::panic::catch_unwind(|| {
+        discovery::remove();
+        bridge::shutdown();
+        let closed = server::wait_for_connections(std::time::Duration::from_millis(300));
+        log!("REAPER exiting; connections closed cleanly: {closed}");
+    });
+    if result.is_err() {
+        log!("panic while REAPER was exiting");
+    }
 }

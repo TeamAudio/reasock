@@ -4,7 +4,7 @@
 
 use serde_json::{json, Map, Value};
 
-pub const PROTOCOL_VERSION: &str = "0.5.0";
+pub const PROTOCOL_VERSION: &str = "0.6.0";
 
 /// An application error: a code outside JSON-RPC's reserved range, with a
 /// name for the OpenRPC document.
@@ -62,16 +62,85 @@ pub const MEDIA_UNAVAILABLE: AppError = AppError {
     message: "REAPER can't open that media file",
 };
 
+pub const OVERLOADED: AppError = AppError {
+    name: "Overloaded",
+    code: -32004,
+    message: "too many calls waiting on this connection, or the call is too large",
+};
+
+// Audition errors carry `data: {reason}`, never a file path.
+pub const INVALID_SESSION: AppError = AppError {
+    name: "InvalidSession",
+    code: -32040,
+    message: "no such audition session",
+};
+pub const AUDITION_INVALIDATED: AppError = AppError {
+    name: "AuditionInvalidated",
+    code: -32041,
+    message: "the audition's project or track is gone; close the session",
+};
+pub const RECORDING: AppError = AppError {
+    name: "Recording",
+    code: -32042,
+    message: "REAPER is recording",
+};
+pub const AUDITION_BUSY: AppError = AppError {
+    name: "AuditionBusy",
+    code: -32043,
+    message: "another connection holds the audition",
+};
+pub const STALE_GENERATION: AppError = AppError {
+    name: "StaleGeneration",
+    code: -32044,
+    message: "a newer call replaced this one",
+};
+pub const NOT_PLAYING: AppError = AppError {
+    name: "NotPlaying",
+    code: -32045,
+    message: "nothing is playing",
+};
+pub const REVISION_CHANGED: AppError = AppError {
+    name: "RevisionChanged",
+    code: -32046,
+    message: "the audition chain changed",
+};
+pub const PREVIEW_FAILED: AppError = AppError {
+    name: "PreviewFailed",
+    code: -32047,
+    message: "REAPER couldn't play the preview",
+};
+pub const UNSUPPORTED_CHAIN: AppError = AppError {
+    name: "UnsupportedChain",
+    code: -32048,
+    message: "the audition chain is empty or can't be used",
+};
+pub const COPY_FAILED: AppError = AppError {
+    name: "CopyFailed",
+    code: -32049,
+    message: "the audition chain couldn't be copied",
+};
+
 pub const APP_ERRORS: &[&AppError] = &[
     &NOT_INITIALIZED,
     &ALREADY_INITIALIZED,
     &UNAUTHORIZED,
+    &OVERLOADED,
     &ACTION_CONFLICT,
     &UNKNOWN_ACTION,
     &UNKNOWN_COMMAND,
     &REGISTRATION_FAILED,
     &NOT_FOUND,
     &MEDIA_UNAVAILABLE,
+    &INVALID_SESSION,
+    &AUDITION_INVALIDATED,
+    &RECORDING,
+    &AUDITION_BUSY,
+    &STALE_GENERATION,
+    &NOT_PLAYING,
+    &REVISION_CHANGED,
+    &PREVIEW_FAILED,
+    &UNSUPPORTED_CHAIN,
+    &COPY_FAILED,
 ];
 
 #[derive(Debug, PartialEq)]
@@ -115,6 +184,10 @@ impl RpcError {
     /// An application error with a more specific message.
     pub fn app(error: &AppError, message: impl Into<String>) -> Self {
         Self::new(error.code, message)
+    }
+    /// An application error whose `data` is `{reason}`.
+    pub fn reason(error: &AppError, reason: &str) -> Self {
+        Self::new(error.code, error.message).with_data(json!({ "reason": reason }))
     }
     pub fn not_initialized() -> Self {
         Self::app(&NOT_INITIALIZED, NOT_INITIALIZED.message)
@@ -195,6 +268,11 @@ fn handle_message(
         Some(_) => return respond(Err(RpcError::invalid_params("params must be an object"))),
     };
     respond(call(&method, Params(params)))
+}
+
+/// A serialized error response.
+pub fn error_reply(id: Value, error: RpcError) -> String {
+    error_response(id, error).to_string()
 }
 
 fn error_response(id: Value, error: RpcError) -> Value {

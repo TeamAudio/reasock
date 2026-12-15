@@ -13,8 +13,10 @@ use crate::collection;
 use crate::model;
 use crate::protocol::{
     self, AppError, Params, RpcError, ACTION_CONFLICT, ALREADY_INITIALIZED, APP_ERRORS,
-    MEDIA_UNAVAILABLE, NOT_FOUND, NOT_INITIALIZED, REGISTRATION_FAILED, UNAUTHORIZED,
-    UNKNOWN_ACTION, UNKNOWN_COMMAND,
+    AUDITION_BUSY, AUDITION_INVALIDATED, COPY_FAILED, INVALID_SESSION, MEDIA_UNAVAILABLE,
+    NOT_FOUND, NOT_INITIALIZED, NOT_PLAYING, OVERLOADED, PREVIEW_FAILED, RECORDING,
+    REGISTRATION_FAILED, REVISION_CHANGED, STALE_GENERATION, UNAUTHORIZED, UNKNOWN_ACTION,
+    UNKNOWN_COMMAND, UNSUPPORTED_CHAIN,
 };
 use crate::server::ConnId;
 use crate::types::*;
@@ -82,7 +84,7 @@ impl Method for Initialize {
         The server always answers with its own `protocolVersion`; if that differs from the \
         client's, the client decides whether to continue.";
     const OPEN: bool = true;
-    const ERRORS: &'static [&'static AppError] = &[&ALREADY_INITIALIZED, &UNAUTHORIZED];
+    const ERRORS: &'static [&'static AppError] = &[&ALREADY_INITIALIZED, &UNAUTHORIZED, &OVERLOADED];
     type Params = InitializeParams;
     type Result = InitializeResult;
 
@@ -109,6 +111,7 @@ impl Method for Initialize {
                         "actions": { "register": true, "run": true },
                         "events": { "available": EventName::ALL },
                         "methods": methods().iter().map(|entry| entry.name).collect::<Vec<_>>(),
+                        "auditionFx": { "version": 0, "copyToTake": true },
                     },
                 },
             },
@@ -517,12 +520,21 @@ impl Method for InsertItems {
         nothing is inserted. Errors about one file (`MediaUnavailable`, or invalid params such \
         as a range past the end of the file) say which file and why in `data`: \
         `{index, path, reason}`. New items get no fades.";
-    const ERRORS: &'static [&'static AppError] = &[&NOT_FOUND, &MEDIA_UNAVAILABLE];
+    const ERRORS: &'static [&'static AppError] = &[
+        &NOT_FOUND,
+        &MEDIA_UNAVAILABLE,
+        &INVALID_SESSION,
+        &AUDITION_INVALIDATED,
+        &RECORDING,
+        &REVISION_CHANGED,
+        &UNSUPPORTED_CHAIN,
+        &COPY_FAILED,
+    ];
     type Params = InsertParams;
     type Result = Inserted;
 
     fn call(ctx: &Ctx, params: InsertParams) -> Result<Inserted, RpcError> {
-        crate::edit::insert(ctx.client(), params)
+        crate::edit::insert(ctx.conn, ctx.client(), params)
     }
 
     fn examples() -> Value {
@@ -551,6 +563,133 @@ impl Method for InsertItems {
                 }] },
             },
         }])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audition
+
+struct AuditionOpen;
+impl Method for AuditionOpen {
+    const NAME: &'static str = "audition.open";
+    const SUMMARY: &'static str = "Take the audition lease on one track";
+    const DESCRIPTION: &'static str = "Previews play through the FX chain of `trackGuid`, a \
+        normal track in the current project, whose `id` must be `project`. One connection \
+        holds the lease at a time; it's never taken from another connection, and it's released \
+        by `audition.close` or when the connection closes. Opening changes nothing in the \
+        project. Only this connection receives `audition.stateChanged` and \
+        `audition.positionChanged`; no subscription is needed. `preventsAnticipativeFx` \
+        reports the track's own performance option, read but never changed: when it's off, \
+        REAPER renders the track's FX ahead of time and the audition reacts to play, seek and \
+        stop with that render-ahead latency (around 200 ms by default).";
+    const ERRORS: &'static [&'static AppError] = &[&RECORDING, &AUDITION_BUSY, &AUDITION_INVALIDATED];
+    type Params = AuditionOpenParams;
+    type Result = AuditionOpened;
+
+    fn call(ctx: &Ctx, params: AuditionOpenParams) -> Result<AuditionOpened, RpcError> {
+        crate::audition::open(ctx.conn, params)
+    }
+}
+
+struct AuditionPlay;
+impl Method for AuditionPlay {
+    const NAME: &'static str = "audition.play";
+    const SUMMARY: &'static str = "Play a range of a file through the audition chain";
+    const DESCRIPTION: &'static str = "Replaces whatever the session is playing. `generation` \
+        must be higher than any this session has used. The range is rounded to the file's \
+        nearest sample frames. Only existing local audio files are accepted. Once accepted (a \
+        fresh generation on a usable session), the generation is used even if the play then \
+        fails: what was playing stops, and `audition.stateChanged` reports `stopped` with \
+        reason `previewFailed`. No new preview starts while REAPER hasn't confirmed stopping an \
+        earlier one (`PreviewFailed`, reason `stopUnconfirmed`). Of several plays and seeks waiting at once, only \
+        the latest play runs; the others are answered `StaleGeneration` with reason \
+        `superseded`.";
+    const ERRORS: &'static [&'static AppError] = &[
+        &INVALID_SESSION,
+        &AUDITION_INVALIDATED,
+        &RECORDING,
+        &STALE_GENERATION,
+        &MEDIA_UNAVAILABLE,
+        &PREVIEW_FAILED,
+    ];
+    type Params = AuditionPlayParams;
+    type Result = AuditionPosition;
+
+    fn call(ctx: &Ctx, params: AuditionPlayParams) -> Result<AuditionPosition, RpcError> {
+        crate::audition::play(ctx.conn, params)
+    }
+}
+
+struct AuditionSeek;
+impl Method for AuditionSeek {
+    const NAME: &'static str = "audition.seek";
+    const SUMMARY: &'static str = "Move the playing preview";
+    const DESCRIPTION: &'static str = "`positionSec` is seconds into the file, inside the playing \
+        range; looping keeps the range. A newer seek waiting at the same time replaces this one.";
+    const ERRORS: &'static [&'static AppError] = &[
+        &INVALID_SESSION,
+        &AUDITION_INVALIDATED,
+        &RECORDING,
+        &STALE_GENERATION,
+        &NOT_PLAYING,
+    ];
+    type Params = AuditionSeekParams;
+    type Result = AuditionPosition;
+
+    fn call(ctx: &Ctx, params: AuditionSeekParams) -> Result<AuditionPosition, RpcError> {
+        crate::audition::seek(ctx.conn, params)
+    }
+}
+
+struct AuditionStop;
+impl Method for AuditionStop {
+    const NAME: &'static str = "audition.stop";
+    const SUMMARY: &'static str = "Stop the preview";
+    const DESCRIPTION: &'static str = "Stops feeding the file; the track's FX tails ring out. \
+        Doesn't touch the transport. Repeating it is harmless, and every accepted stop moves the \
+        session to its generation. Plays and seeks waiting before it are dropped. Works on an \
+        invalidated session. If REAPER doesn't confirm the stop, the answer is `PreviewFailed` \
+        with reason `stopUnconfirmed`; the stop is retried, and `audition.stateChanged` \
+        reports `stopped` once it succeeds.";
+    const ERRORS: &'static [&'static AppError] = &[&INVALID_SESSION, &STALE_GENERATION, &PREVIEW_FAILED];
+    type Params = AuditionStopParams;
+    type Result = AuditionStopped;
+
+    fn call(ctx: &Ctx, params: AuditionStopParams) -> Result<AuditionStopped, RpcError> {
+        crate::audition::stop(ctx.conn, params)
+    }
+}
+
+struct AuditionShowChain;
+impl Method for AuditionShowChain {
+    const NAME: &'static str = "audition.showChain";
+    const SUMMARY: &'static str = "Open the audition track's FX chain window";
+    const ERRORS: &'static [&'static AppError] =
+        &[&INVALID_SESSION, &AUDITION_INVALIDATED, &RECORDING, &UNSUPPORTED_CHAIN];
+    type Params = AuditionSessionParams;
+    type Result = Empty;
+
+    fn call(ctx: &Ctx, params: AuditionSessionParams) -> Result<Empty, RpcError> {
+        crate::audition::show_chain(ctx.conn, params)
+    }
+}
+
+struct AuditionClose;
+impl Method for AuditionClose {
+    const NAME: &'static str = "audition.close";
+    const SUMMARY: &'static str = "Stop and release the audition lease";
+    const DESCRIPTION: &'static str = "The owner receives `audition.stateChanged` with state \
+        `invalidated` and reason `closed`. Closing the session this connection closed last \
+        succeeds again. While REAPER hasn't confirmed stopping the session's preview, the lease \
+        is kept and the answer is `PreviewFailed` with reason `stopUnconfirmed`: the stop is \
+        retried every tick, `audition.stateChanged` reports `stopped` once it succeeds, and \
+        closing then works. Until then the session never reports `stopped`.";
+    const ERRORS: &'static [&'static AppError] = &[&INVALID_SESSION, &PREVIEW_FAILED];
+    type Params = AuditionSessionParams;
+    type Result = Empty;
+
+    fn call(ctx: &Ctx, params: AuditionSessionParams) -> Result<Empty, RpcError> {
+        crate::audition::close(ctx.conn, params)
     }
 }
 
@@ -629,6 +768,23 @@ impl Notification for TracksSelectionChanged {
     type Params = TracksChange;
 }
 
+struct AuditionPositionNotification;
+impl Notification for AuditionPositionNotification {
+    const NAME: &'static str = "audition.positionChanged";
+    const SUMMARY: &'static str = "Where the audition preview is";
+    const DESCRIPTION: &'static str = "Sent only to the lease owner, at most 20 times a second         while playing, with the latest position only.";
+    type Params = AuditionPositionChanged;
+}
+
+struct AuditionStateNotification;
+impl Notification for AuditionStateNotification {
+    const NAME: &'static str = "audition.stateChanged";
+    const SUMMARY: &'static str = "The audition started, stopped, or became unusable, or its chain changed";
+    const DESCRIPTION: &'static str = "Sent only to the lease owner. State changes are sent at         once; revision-only changes (`reason` `revisionChanged`) at most 20 times a second. \
+        `invalidated` always applies, whatever its generation.";
+    type Params = AuditionStateChanged;
+}
+
 // ---------------------------------------------------------------------------
 // Registry and dispatch
 
@@ -684,6 +840,12 @@ pub fn methods() -> &'static [Entry] {
             entry::<ListSelectedTracks>(),
             entry::<GetTracks>(),
             entry::<ListMarkers>(),
+            entry::<AuditionOpen>(),
+            entry::<AuditionPlay>(),
+            entry::<AuditionSeek>(),
+            entry::<AuditionStop>(),
+            entry::<AuditionShowChain>(),
+            entry::<AuditionClose>(),
             entry::<GetDebugStats>(),
         ]
     })
@@ -701,6 +863,8 @@ fn notifications() -> Vec<(&'static str, fn(&mut Generators) -> Value)> {
         of::<ProjectEdited>(),
         of::<ItemsSelectionChanged>(),
         of::<TracksSelectionChanged>(),
+        of::<AuditionPositionNotification>(),
+        of::<AuditionStateNotification>(),
     ]
 }
 

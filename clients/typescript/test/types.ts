@@ -11,6 +11,27 @@ async function usage() {
   await reasock.call("action.run", { command: 40044 });
   await reasock.call("action.run", { command: "_SWS_ABOUT" });
 
+  const { id } = await reasock.call("project.get");
+  const lease = await reasock.call("audition.open", { project: id, trackGuid: "{GUID}" });
+  lease.generation satisfies number;
+  lease.preventsAnticipativeFx satisfies boolean;
+  const played = await reasock.call("audition.play", {
+    session: lease.session, generation: 1, path: "/a.wav", startSec: 0, endSec: 1, loop: true, gain: 0.5,
+  });
+  played.positionSec satisfies number;
+  // @ts-expect-error loop is required
+  await reasock.call("audition.play", { session: lease.session, generation: 2, path: "/a.wav", startSec: 0, endSec: 1, gain: 1 });
+  await reasock.call("audition.seek", { session: lease.session, generation: 1, positionSec: 0.5 });
+  await reasock.call("audition.stop", { session: lease.session, generation: 1 });
+  await reasock.call("audition.showChain", { session: lease.session });
+  const inserted = await reasock.call("items.insert", {
+    files: [{ path: "/a.wav" }], track: "{GUID}", copyAuditionFx: { session: lease.session, revision: lease.revision },
+  });
+  inserted.copiedFxCount satisfies number | null | undefined;
+  await reasock.call("audition.close", { session: lease.session });
+  reasock.on("audition.stateChanged", (change) => change.state satisfies "playing" | "stopped" | "invalidated");
+  reasock.on("audition.positionChanged", (change) => change.positionSec satisfies number);
+
   // @ts-expect-error unknown method
   await reasock.call("items.nope");
   // @ts-expect-error takes.list requires { item }

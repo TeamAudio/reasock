@@ -8,7 +8,8 @@
 
 use crate::api::not_found;
 use crate::model;
-use crate::protocol::{RpcError, MEDIA_UNAVAILABLE, NOT_FOUND};
+use crate::protocol::{RpcError, COPY_FAILED, MEDIA_UNAVAILABLE, NOT_FOUND};
+use crate::server::ConnId;
 use crate::types::{
     Arrange, Empty, ExtKey, InsertFile, InsertParams, InsertPosition, Inserted, PositionKeyword,
     SetItemsParams, SetTakesParams, TrackKeyword, TrackTarget, MAX_EXT_VALUE,
@@ -329,12 +330,22 @@ struct FileExtras {
     ext: ExtWrites,
 }
 
-pub fn insert(client: &str, params: InsertParams) -> Result<Inserted, RpcError> {
+pub fn insert(conn: ConnId, client: &str, params: InsertParams) -> Result<Inserted, RpcError> {
     let low = Reaper::get().low();
     if params.files.is_empty() || params.files.len() > MAX_INSERT_FILES {
         return Err(RpcError::invalid_params(format!(
             "files must hold 1 to {MAX_INSERT_FILES} files"
         )));
+    }
+    if params.copy_audition_fx.is_some() {
+        let explicit_track = matches!(params.track, Some(TrackTarget::Guid(_)));
+        let sequence = params.arrange.unwrap_or_default() == Arrange::Sequence;
+        if params.files.len() != 1 || !sequence || !explicit_track {
+            return Err(RpcError::invalid_params(
+                "copyAuditionFx needs exactly one file, arrange \"sequence\", and track given as a GUID",
+            )
+            .with_data(json!({ "reason": "copyAuditionFxShape" })));
+        }
     }
     let position = match params.position {
         None | Some(InsertPosition::Keyword(PositionKeyword::Cursor)) => None,
@@ -385,18 +396,23 @@ pub fn insert(client: &str, params: InsertParams) -> Result<Inserted, RpcError> 
         sources.0.push(open(index, file)?);
     }
 
+    // Last check before changing anything: the chain must be exactly what
+    // the client auditioned.
+    let chain = match (&params.copy_audition_fx, &target) {
+        (Some(copy), Target::Track(track)) => Some(crate::audition::prepare_copy(conn, copy, *track)?),
+        _ => None,
+    };
+
     let start = position.unwrap_or_else(|| unsafe { low.GetCursorPositionEx(null_mut()) });
     let select = params.select.unwrap_or(true);
     unsafe { low.Undo_BeginBlock2(null_mut()) };
     low.PreventUIRefresh(1);
-    if select {
-        unsafe { low.SelectAllMediaItems(null_mut(), false) };
-    }
     let mut track = match target {
         Target::Track(track) => track,
         Target::NewTrack(index) => add_track(index, track_name.as_ref()),
     };
     let mut items: Vec<*mut raw::MediaItem> = Vec::new();
+    let mut takes: Vec<*mut raw::MediaItem_Take> = Vec::new();
     let mut end = start;
     unsafe {
         match arrange {
@@ -413,7 +429,7 @@ pub fn insert(client: &str, params: InsertParams) -> Result<Inserted, RpcError> 
                     let item = low.AddMediaItemToTrack(track);
                     low.SetMediaItemInfo_Value(item, c"D_POSITION".as_ptr(), position);
                     low.SetMediaItemInfo_Value(item, c"D_LENGTH".as_ptr(), length);
-                    add_take(item, source);
+                    takes.push(add_take(item, source));
                     write_item_extras(item, extras.notes.as_ref(), &extras.ext);
                     items.push(item);
                     end = end.max(position + length);
@@ -441,7 +457,38 @@ pub fn insert(client: &str, params: InsertParams) -> Result<Inserted, RpcError> 
                 end = start + length;
             }
         }
+    }
+    let mut copied_fx_count = None;
+    if let Some(chain) = &chain {
+        let copied = match takes.first() {
+            Some(&take) => unsafe { crate::audition::copy_chain(chain, take) },
+            None => Err(RpcError::reason(&COPY_FAILED, "copyFailed")),
+        };
+        match copied {
+            Ok(count) => copied_fx_count = Some(count),
+            Err(error) => {
+                // Take back only what this call created; selection and the
+                // cursor haven't been touched yet.
+                let mut error = error;
+                for &item in &items {
+                    let removed = unsafe { low.DeleteTrackMediaItem(low.GetMediaItem_Track(item), item) };
+                    if !removed {
+                        error = RpcError::reason(&COPY_FAILED, "partialInsert");
+                    }
+                }
+                low.PreventUIRefresh(-1);
+                low.UpdateArrange();
+                let flags = raw::UNDO_STATE_ITEMS | raw::UNDO_STATE_TRACKCFG;
+                unsafe { low.Undo_EndBlock2(null_mut(), undo.as_ptr(), flags as i32) };
+                return Err(error);
+            }
+        }
+    }
+    unsafe {
         if select {
+            // After the items exist, which doesn't select them, so this ends
+            // the same as deselecting first.
+            low.SelectAllMediaItems(null_mut(), false);
             for &item in &items {
                 low.SetMediaItemSelected(item, true);
             }
@@ -456,6 +503,7 @@ pub fn insert(client: &str, params: InsertParams) -> Result<Inserted, RpcError> 
     unsafe { low.Undo_EndBlock2(null_mut(), undo.as_ptr(), flags as i32) };
 
     Ok(Inserted {
+        copied_fx_count,
         items: items
             .into_iter()
             .filter_map(MediaItem::new)

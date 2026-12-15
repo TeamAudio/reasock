@@ -370,6 +370,7 @@ pub fn project() -> Project {
     });
     let path = current.and_then(|current| current.file_path);
     Project {
+        id: crate::audition::project_id(),
         tab,
         name: path.as_ref().and_then(|path| path.file_stem()).map(str::to_owned),
         path: path.map(|path| path.into_string()),
