@@ -33,37 +33,16 @@ jobs:
           token: ${{ secrets.REASCRIPTS_PUBLISH_TOKEN }}
           path: reascripts
 
-      - uses: ruby/setup-ruby@v1
+      - name: Write the package descriptor
+        run: python3 scripts/reapack.py descriptor --tag "$TAG" --reascripts reascripts
+
+      # Commit, reapack-index, push, labels and the PR (with retries) live in
+      # the shared action, so every project publishes the same way.
+      - name: Publish to ReaPack
+        uses: TeamAudio/reascripts/.github/actions/reapack-publish@main
         with:
-          ruby-version: "3.2"
-
-      - name: Install reapack-index (pandoc renders @about)
-        run: |
-          sudo apt-get update && sudo apt-get install -y pandoc
-          gem install reapack-index
-
-      - name: Write the package and update the index
-        run: |
-          set -euo pipefail
-          python3 scripts/reapack.py descriptor --tag "$TAG" --reascripts reascripts
-          cd reascripts
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "reapack/reasock/${TAG}-${GITHUB_RUN_ID}"
-          git add Extensions/ReaSock.ext
-          git commit -m "ReaPack: ReaSock ${TAG}"
-          # The indexer makes its own commit, as elsewhere in reascripts.
-          reapack-index --commit --scan "$(git rev-parse HEAD)"
-
-      - name: Open the reascripts PR
-        env:
-          GH_TOKEN: ${{ secrets.REASCRIPTS_PUBLISH_TOKEN }}
-        run: |
-          set -euo pipefail
-          cd reascripts
-          git push origin HEAD
-          gh label create reapack --description "ReaPack publish" --color 0e8a16 --force
-          gh label create reasock --description "ReaSock" --color 1d76db --force
-          gh pr create --base main --title "ReaPack: ReaSock ${TAG}" \
-            --body "Automated ReaPack publish for [ReaSock ${TAG}](https://github.com/TeamAudio/reasock/releases/tag/${TAG})." \
-            --label reapack --label reasock
+          token: ${{ secrets.REASCRIPTS_PUBLISH_TOKEN }}
+          tag: ${{ env.TAG }}
+          package-name: ReaSock
+          package-slug: reasock
+          paths: Extensions/ReaSock.ext
